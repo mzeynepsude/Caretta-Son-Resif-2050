@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caretta: Okyanus Kâşifleri'nin İzinde</title>
+<style>
+  html,body{margin:0;height:100%;background:#031a2b;color:#e8f6ff;font-family:'Segoe UI',system-ui,sans-serif;overflow:hidden}
+  #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+  canvas{background:#06314d;max-width:100%;max-height:100%;border-radius:10px;box-shadow:0 0 40px #000a}
+  #overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#031a2bdd;text-align:center;padding:20px}
+  #overlay .card{max-width:640px;background:#0a3a5c;border:2px solid #4fd1ff55;border-radius:16px;padding:24px 30px}
+  h1{margin:0 0 6px;font-size:28px;color:#7fe3ff}
+  .sub{color:#9fd8ee;margin-bottom:14px}
+  button{background:#22c3ee;border:0;color:#012;font-weight:700;font-size:18px;padding:10px 28px;border-radius:30px;cursor:pointer}
+  button:hover{background:#6fe3ff}
+  .keys{font-size:14px;color:#cdeeff;line-height:1.7;text-align:left;margin:12px 0}
+  .dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin:0 4px 0 8px;vertical-align:middle}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="960" height="600"></canvas>
+  <div id="overlay"><div class="card" id="card"></div></div>
+</div>
+
+<script src="caretta_data.js"></script>
+<script>
+// ============ AYARLAR ============
+const W = 960, H = 600, WORLD_W = 4800, WORLD_H = 720;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const overlay = document.getElementById('overlay'), card = document.getElementById('card');
+
+const TYPES = {
+  plastic: {name:'Plastik', color:'#ffd21f', crab:'Sarı Yengeç',  want:'plastik'},
+  glass:   {name:'Cam',     color:'#2ecc71', crab:'Yeşil İstiridye', want:'cam'},
+  metal:   {name:'Metal',   color:'#aab4bd', crab:'Gri Istakoz',  want:'metal'},
+  paper:   {name:'Kağıt',   color:'#3b8cff', crab:'Mavi Midye',   want:'kağıt'}
+};
+const TYPE_KEYS = Object.keys(TYPES);
+
+// Rozetler (başarım)
+const BADGES = [
+  {id:'plastic', icon:'🎖️', name:'Plastik Avcısı',      desc:'10 plastik teslim et',  perk:'+%10 hız',
+   test:s=>s.delivered.plastic>=10},
+  {id:'glass',   icon:'🎖️', name:'Cam Ustası',          desc:'10 cam teslim et',      perk:'Geniş ışık alanı',
+   test:s=>s.delivered.glass>=10},
+  {id:'metal',   icon:'🎖️', name:'Metal Dönüştürücü',   desc:'10 metal teslim et',    perk:'+1 kabuk yuvası',
+   test:s=>s.delivered.metal>=10},
+  {id:'thermal', icon:'🎖️', name:'Termal Kâşif',        desc:'Sıcak suda toplam 30 sn dayan', perk:'Isı barı yavaş dolar',
+   test:s=>s.hotTime>=30},
+  {id:'zero',    icon:'🎖️', name:'Sıfır Atık Öncüsü',   desc:'Her türden en az 5 teslim et', perk:'Özel ışıma',
+   test:s=>TYPE_KEYS.every(k=>s.delivered[k]>=5)},
+  {id:'envoy',   icon:'🏆', name:'İklim Elçisi',        desc:'Okyanus Kâşifleri üssüne ulaş', perk:'COP31 İklim Elçisi!',
+   test:s=>s.won}
+];
+
+// ============ GİRDİ ============
+const keys = {};
+addEventListener('keydown', e=>{
+  keys[e.key.toLowerCase()] = true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if(e.key===' ' && state==='play') giveItem();
+  if(e.key.toLowerCase()==='q' && state==='play') cycleItem();
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+
+// ============ GÖRSEL ============
+// Gerçekçi 3D render Caretta: beyaz arka plan kenarlardan taranarak şeffaflaştırılır
+let mascot = null, mascotOK = false;
+(function(){
+  const img = new Image();
+  img.onload = ()=>{
+    const c = document.createElement('canvas'); c.width=img.width; c.height=img.height;
+    const x = c.getContext('2d'); x.drawImage(img,0,0);
+    const d = x.getImageData(0,0,c.width,c.height), p = d.data, w=c.width, h=c.height;
+    const isBg = i => p[i]>235 && p[i+1]>235 && p[i+2]>235;
+    const seen = new Uint8Array(w*h), stack=[];
+    for(let i=0;i<w;i++){ stack.push(i, (h-1)*w+i); }
+    for(let j=0;j<h;j++){ stack.push(j*w, j*w+w-1); }
+    while(stack.length){
+      const k = stack.pop(); if(seen[k]) continue; seen[k]=1;
+      if(!isBg(k*4)) continue;
+      p[k*4+3]=0;
+      const px=k%w, py=(k/w)|0;
+      if(px>0) stack.push(k-1); if(px<w-1) stack.push(k+1);
+      if(py>0) stack.push(k-w); if(py<h-1) stack.push(k+w);
+    }
+    x.putImageData(d,0,0);
+    // kenarları yumuşat + sınır kutusuna kırp
+    let minX=w,minY=h,maxX=0,maxY=0;
+    for(let k=0;k<w*h;k++) if(p[k*4+3]>0){ const px=k%w, py=(k/w)|0; if(px<minX)minX=px; if(px>maxX)maxX=px; if(py<minY)minY=py; if(py>maxY)maxY=py; }
+    const out = document.createElement('canvas'); out.width=maxX-minX+1; out.height=maxY-minY+1;
+    out.getContext('2d').drawImage(c,minX,minY,out.width,out.height,0,0,out.width,out.height);
+    mascot = out; mascotOK = true;
+  };
+  img.src = window.CARETTA_SRC;
+})();
+
+// Tohumlu rastgele (her oyunda aynı harita)
+let seed = 42;
+function rnd(){ seed = (seed*16807)%2147483647; return (seed-1)/2147483646; }
+
+// ============ DÜNYA ============
+let state='menu', S, player, trash, crabs, hotZones, bubbles, buildings, toasts, cam, base, speech;
+
+function newGame(){
+  seed = 42;
+  S = {delivered:{plastic:0,glass:0,metal:0,paper:0}, collected:0, hotTime:0, badges:{}, won:false, totalDelivered:0, time:0};
+  player = {x:150, y:360, vx:0, vy:0, dir:1, slots:3, inv:[], heat:0, faint:0, checkpoint:{x:150,y:360}, hurt:0};
+  cam = {x:0, y:0};
+  toasts = []; speech = {text:'', t:0};
+
+  // Batık bina silüetleri
+  buildings = [];
+  for(let x=0; x<WORLD_W; x+=120+rnd()*100){
+    const h = 180+rnd()*360;
+    buildings.push({x, w:70+rnd()*90, h, layer: rnd()<0.5?0.5:0.75});
+  }
+  bubbles = Array.from({length:70}, ()=>({x:rnd()*WORLD_W, y:rnd()*WORLD_H, r:1+rnd()*3, s:10+rnd()*25}));
+
+  // Sıcak su bölgeleri (dikey hareket eder; üstten ya da alttan geçilebilir)
+  hotZones = [
+    {x:1100,w:260,y:150,h:330,amp:90,sp:0.5,ph:0},
+    {x:1850,w:300,y:260,h:300,amp:110,sp:0.4,ph:1.5},
+    {x:2650,w:280,y:120,h:320,amp:100,sp:0.6,ph:3},
+    {x:3350,w:320,y:300,h:300,amp:120,sp:0.45,ph:4.5}
+  ];
+
+  // Kabuklular (taş/batık zemin üzerinde)
+  const crabX = [450, 1000, 1550, 2300, 2500, 3050, 3650, 4150];
+  crabs = crabX.map((x,i)=>({x, y:620+rnd()*40, type:TYPE_KEYS[i%4], shake:0, happy:0, say:'', sayT:0}));
+
+  // Çöpler
+  trash = [];
+  let tries=0;
+  while(trash.length<64 && tries<2000){
+    tries++;
+    const x=200+rnd()*(WORLD_W-600), y=70+rnd()*560;
+    if(inHot(x,y,30,0)) continue;
+    trash.push({x, y, type:TYPE_KEYS[Math.floor(rnd()*4)], ph:rnd()*6.28, got:false});
+  }
+
+  // Okyanus Kâşifleri üssü
+  base = {x:WORLD_W-260, y:330, r:120, open:false};
+  say('Ben Caretta! Okyanus Kâşifleri\'ni bulmalıyım… Önce şu çöpleri toplayayım.', 6);
+}
+
+function say(t, sec=4){ speech = {text:t, t:sec}; }
+function toast(t, color='#ffdf6b'){ toasts.push({t, life:4, color}); }
+
+function zoneRect(z, time){
+  return {x:z.x, y:z.y + Math.sin(time*z.sp+z.ph)*z.amp, w:z.w, h:z.h};
+}
+function inHot(x,y,pad,time){
+  for(const z of hotZones){
+    const r = zoneRect(z,time);
+    if(x>r.x-pad && x<r.x+r.w+pad && y>r.y-pad && y<r.y+r.h+pad) return true;
+  }
+  return false;
+}
+
+// ============ OYNANIŞ ============
+function speedMul(){
+  let m = 1 - 0.08*player.inv.length;       // kabuk doldukça ağırlaşır
+  if(S.badges.plastic) m*=1.1;
+  return Math.max(0.5,m);
+}
+
+function giveItem(){
+  const near = crabs.find(c=>Math.hypot(c.x-player.x, c.y-player.y)<95);
+  if(!near){ say('Teslim edecek bir kabuklu yakında değil.', 2); return; }
+  if(!player.inv.length){ say('Kabuğum boş… önce çöp toplamalıyım.', 2); return; }
+  const item = player.inv[0];
+  if(item===near.type){
+    player.inv.shift();
+    S.delivered[item]++; S.totalDelivered++;
+    near.happy = 1.2; near.say='Teşekkürler! ✨'; near.sayT=2;
+    onDelivered(item);
+  } else {
+    near.shake = 0.6;
+    near.say = `Ben ${TYPES[near.type].want} istiyorum!`; near.sayT = 2.2;
+    player.inv.push(player.inv.shift()); // sırayı döndür
+    say(`Yanlış çöp! ${TYPES[near.type].crab} ${TYPES[near.type].want} istiyor.`, 2.5);
+  }
+}
+function cycleItem(){ if(player.inv.length>1) player.inv.push(player.inv.shift()); }
+
+function onDelivered(type){
+  if(type==='metal' && S.delivered.metal===3) say('Gri Istakoz kabuğuma zırh ekledi! +1 yuva.', 3), player.slots++;
+  if(type==='glass' && S.delivered.glass===3) say('Yeşil İstiridye kabuğuma sedef kaplıyor, ışığım büyüdü!', 3);
+  if(type==='plastic' && S.delivered.plastic===3) say('Sarı Yengeç kabuğumu parlattı, daha hızlı süzülüyorum!', 3);
+  if(type==='paper' && S.delivered.paper===3) say('Mavi Midye yaralarımı iyileştirdi.', 3), player.heat=0;
+  if(S.totalDelivered>=20 && !base.open){
+    base.open=true;
+    say('Şehir temizleniyor… Okyanus Kâşifleri üssünün kapısı açıldı! Sağa doğru yüz!', 6);
+    toast('📡 Üssün kapısı açıldı!','#7fe3ff');
+  }
+}
+
+function checkBadges(){
+  for(const b of BADGES){
+    if(!S.badges[b.id] && b.test(S)){
+      S.badges[b.id]=true;
+      if(b.id==='metal') player.slots++;
+      toast(`${b.icon} ROZET: ${b.name} — ${b.perk}`);
+    }
+  }
+}
+
+function update(dt){
+  S.time += dt;
+  // Hareket
+  let ax=0, ay=0;
+  if(keys['arrowleft']||keys['a']) ax-=1;
+  if(keys['arrowright']||keys['d']) ax+=1;
+  if(keys['arrowup']||keys['w']) ay-=1;
+  if(keys['arrowdown']||keys['s']) ay+=1;
+  if(player.faint>0){ ax=ay=0; player.faint-=dt; if(player.faint<=0){ player.x=player.checkpoint.x; player.y=player.checkpoint.y; player.heat=20; say('Bayıldım… Son güvenli yerden devam ediyorum.',3);} }
+  const len = Math.hypot(ax,ay)||1;
+  const sp = 330*speedMul();
+  player.vx += (ax/len*sp - player.vx)*Math.min(1,dt*5);
+  player.vy += (ay/len*sp - player.vy)*Math.min(1,dt*5);
+  if(ax) player.dir = ax>0?1:-1;
+  player.x = Math.max(30, Math.min(WORLD_W-30, player.x+player.vx*dt));
+  player.y = Math.max(40, Math.min(WORLD_H-40, player.y+player.vy*dt));
+
+  // Kontrol noktası: her 800 pikselde güvenli bölgede
+  const cp = Math.floor(player.x/800)*800+150;
+  if(!inHot(cp,360,60,S.time) && player.x>cp && player.faint<=0 && !inHot(player.x,player.y,40,S.time)) player.checkpoint = {x:Math.max(150,player.x-40), y:player.y};
+
+  // Çöp toplama
+  for(const t of trash){
+    if(t.got) continue;
+    if(Math.hypot(t.x-player.x, t.y-player.y)<42){
+      if(player.inv.length<player.slots){
+        t.got=true; player.inv.push(t.type); S.collected++;
+      } else if(!S._fullMsg || S.time-S._fullMsg>3){
+        S._fullMsg=S.time; say('Kabuğum dolu! Çöpleri kabuklulara teslim etmeliyim.', 2.5);
+      }
+    }
+  }
+
+  // Sıcak su
+  const hot = inHot(player.x,player.y,0,S.time);
+  const resist = S.badges.thermal?0.8:1;
+  if(hot && player.faint<=0){
+    player.heat += 28*resist*dt; S.hotTime+=dt; player.hurt=1;
+    if(player.heat>=100){ player.heat=100; player.faint=2; }
+  } else player.heat = Math.max(0, player.heat-18*dt);
+  player.hurt = Math.max(0, player.hurt-dt*2);
+
+  // Üs
+  if(base.open && !S.won && Math.hypot(base.x-player.x, base.y-player.y)<base.r){
+    S.won=true; state='win'; checkBadges(); showWin();
+  }
+
+  // Kabukluların zamanlayıcıları
+  for(const c of crabs){ c.shake=Math.max(0,c.shake-dt); c.happy=Math.max(0,c.happy-dt); c.sayT=Math.max(0,c.sayT-dt);
+    // yakınlaşınca ne istediğini söyle
+    if(c.sayT<=0 && Math.hypot(c.x-player.x,c.y-player.y)<150){ c.say=`${TYPES[c.type].want.charAt(0).toUpperCase()+TYPES[c.type].want.slice(1)} getir!`; c.sayT=0.3; }
+  }
+  speech.t = Math.max(0, speech.t-dt);
+  for(const t of toasts) t.life-=dt;
+  toasts = toasts.filter(t=>t.life>0);
+  checkBadges();
+
+  // Kamera
+  cam.x += (player.x-W/2-cam.x)*Math.min(1,dt*5);
+  cam.y += (player.y-H/2-cam.y)*Math.min(1,dt*5);
+  cam.x = Math.max(0,Math.min(WORLD_W-W,cam.x));
+  cam.y = Math.max(0,Math.min(WORLD_H-H,cam.y));
+}
+
+// ============ ÇİZİM ============
+function draw(){
+  const t = S.time;
+  // Derinliğe göre su rengi
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0d5d86'); g.addColorStop(1,'#031a2b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+
+  // Işık huzmeleri
+  ctx.save(); ctx.globalAlpha=0.07; ctx.fillStyle='#bfefff';
+  for(let i=0;i<6;i++){ const x=(i*220 - cam.x*0.2 + Math.sin(t*0.3+i)*30)%1200;
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x+80,0); ctx.lineTo(x-120,H); ctx.lineTo(x-200,H); ctx.fill(); }
+  ctx.restore();
+
+  // Batık şehir (paralaks)
+  for(const b of buildings){
+    const px = b.x - cam.x*b.layer, py = WORLD_H-b.h - cam.y*b.layer*0.6 + 30;
+    if(px<-200||px>W+200) continue;
+    ctx.fillStyle = b.layer===0.5?'#08354f':'#062a40';
+    ctx.fillRect(px,py,b.w,b.h+200);
+    ctx.fillStyle = '#0c4a6b66';
+    for(let wy=py+20; wy<py+b.h; wy+=34) for(let wx=px+10; wx<px+b.w-10; wx+=22) ctx.fillRect(wx,wy,10,16);
+  }
+
+  ctx.save(); ctx.translate(-cam.x,-cam.y);
+
+  // Deniz tabanı
+  ctx.fillStyle='#1b2a2f'; ctx.fillRect(0,WORLD_H-50,WORLD_W,60);
+  ctx.fillStyle='#24383d'; for(let x=0;x<WORLD_W;x+=90) ctx.fillRect(x,WORLD_H-52,50,8);
+
+  // Baloncuklar
+  ctx.fillStyle='#bfefff55';
+  for(const b of bubbles){ b.y-=b.s*0.016; if(b.y<0) b.y=WORLD_H; ctx.beginPath(); ctx.arc(b.x+Math.sin(t+b.y*0.02)*6,b.y,b.r,0,6.28); ctx.fill(); }
+
+  // Sıcak su bölgeleri
+  for(const z of hotZones){
+    const r = zoneRect(z,t);
+    const hg = ctx.createLinearGradient(0,r.y,0,r.y+r.h);
+    hg.addColorStop(0,'#ff4a1a55'); hg.addColorStop(0.5,'#ff8a1faa'); hg.addColorStop(1,'#ff4a1a55');
+    ctx.fillStyle=hg; ctx.fillRect(r.x,r.y,r.w,r.h);
+    ctx.strokeStyle='#ffd08a88'; ctx.lineWidth=2;
+    for(let i=0;i<5;i++){ ctx.beginPath(); const xx=r.x+20+i*(r.w-40)/4;
+      for(let yy=r.y; yy<r.y+r.h; yy+=10) ctx.lineTo(xx+Math.sin(yy*0.05+t*3+i)*8, yy);
+      ctx.stroke(); }
+    ctx.fillStyle='#fff'; ctx.font='bold 16px sans-serif'; ctx.textAlign='center';
+    ctx.fillText('🔥 SICAK SU', r.x+r.w/2, r.y-8);
+  }
+
+  // Üs
+  ctx.save(); ctx.translate(base.x,base.y);
+  ctx.fillStyle=base.open?'#13829c':'#1c3c4d'; ctx.beginPath(); ctx.arc(0,0,base.r,0,6.28); ctx.fill();
+  ctx.strokeStyle=base.open?'#7fe3ff':'#5a7686'; ctx.lineWidth=5; ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.font='bold 17px sans-serif'; ctx.textAlign='center';
+  ctx.fillText('OKYANUS KÂŞİFLERİ', 0, -8); ctx.fillText(base.open?'ÜSSÜ — AÇIK ✔':'ÜSSÜ — KİLİTLİ 🔒', 0, 16);
+  ctx.restore();
+
+  // Kabuklular
+  for(const c of crabs){ drawCrab(c,t); }
+
+  // Çöpler
+  for(const it of trash){
+    if(it.got) continue;
+    const y = it.y + Math.sin(t*1.5+it.ph)*6;
+    drawTrash(it.x,y,it.type);
+  }
+
+  // Caretta
+  drawPlayer(t);
+
+  ctx.restore();
+
+  // Sıcaklık efekti ekranı
+  if(player.heat>5){
+    const a = Math.min(0.5, player.heat/200);
+    const vg = ctx.createRadialGradient(W/2,H/2,H*0.3,W/2,H/2,H*0.8);
+    vg.addColorStop(0,'#ff3b1a00'); vg.addColorStop(1,`rgba(255,59,26,${a*2})`);
+    ctx.fillStyle=vg; ctx.fillRect(0,0,W,H);
+  }
+  if(player.faint>0){ ctx.fillStyle='#000a'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff'; ctx.font='bold 28px sans-serif'; ctx.textAlign='center'; ctx.fillText('😵 Çok sıcak! Bayıldın…',W/2,H/2); }
+
+  drawHUD();
+}
+
+function drawTrash(x,y,type){
+  const c = TYPES[type].color;
+  ctx.save(); ctx.translate(x,y);
+  ctx.shadowColor=c; ctx.shadowBlur=12; ctx.fillStyle=c; ctx.strokeStyle='#0008'; ctx.lineWidth=2;
+  if(type==='plastic'){ ctx.beginPath(); ctx.roundRect(-9,-13,18,26,5); ctx.fill(); ctx.stroke(); ctx.fillRect(-4,-18,8,6); }
+  else if(type==='glass'){ ctx.beginPath(); ctx.roundRect(-8,-6,16,20,4); ctx.fill(); ctx.stroke(); ctx.fillRect(-3,-18,6,12); }
+  else if(type==='metal'){ ctx.beginPath(); ctx.roundRect(-11,-10,22,20,3); ctx.fill(); ctx.stroke(); ctx.fillStyle='#0004'; ctx.fillRect(-11,-3,22,3); }
+  else { ctx.beginPath(); ctx.moveTo(-12,-10); ctx.lineTo(10,-12); ctx.lineTo(12,10); ctx.lineTo(-10,12); ctx.closePath(); ctx.fill(); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawCrab(c,t){
+  const col = TYPES[c.type].color;
+  const sx = c.shake>0 ? Math.sin(t*60)*5 : 0;
+  const bob = c.happy>0 ? -Math.abs(Math.sin(t*10))*14 : 0;
+  ctx.save(); ctx.translate(c.x+sx, c.y+bob);
+  // kabuk
+  ctx.fillStyle=col; ctx.strokeStyle='#000a'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.ellipse(0,0,36,26,0,Math.PI,0); ctx.fill(); ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(0,0,36,10,0,0,Math.PI); ctx.fillStyle=shade(col); ctx.fill(); ctx.stroke();
+  // desen
+  ctx.strokeStyle='#0004'; ctx.lineWidth=2;
+  for(let i=-24;i<=24;i+=12){ ctx.beginPath(); ctx.moveTo(i,0); ctx.quadraticCurveTo(i*0.7,-14,i*0.4,-24); ctx.stroke(); }
+  // gözler
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(-12,-4,6,0,6.28); ctx.arc(12,-4,6,0,6.28); ctx.fill();
+  ctx.fillStyle='#000'; ctx.beginPath(); ctx.arc(-11,-4,2.5,0,6.28); ctx.arc(13,-4,2.5,0,6.28); ctx.fill();
+  // kıskaçlar
+  ctx.fillStyle=col; ctx.strokeStyle='#000a'; ctx.lineWidth=2;
+  for(const s of [-1,1]){ ctx.beginPath(); ctx.arc(s*44,2,9,0,6.28); ctx.fill(); ctx.stroke(); }
+  // isim etiketi
+  ctx.fillStyle='#fff'; ctx.font='12px sans-serif'; ctx.textAlign='center';
+  ctx.fillText(TYPES[c.type].crab, 0, 24);
+  // konuşma balonu
+  if(c.sayT>0 && c.say){
+    ctx.font='bold 14px sans-serif';
+    const w = ctx.measureText(c.say).width+18;
+    ctx.fillStyle='#fffffff0'; ctx.beginPath(); ctx.roundRect(-w/2,-72,w,28,10); ctx.fill();
+    ctx.fillStyle='#08334d'; ctx.fillText(c.say,0,-53);
+  }
+  ctx.restore();
+}
+
+function shade(hex){
+  const n = parseInt(hex.slice(1),16);
+  const r=(n>>16)*0.7|0, g=((n>>8)&255)*0.7|0, b=(n&255)*0.7|0;
+  return `rgb(${r},${g},${b})`;
+}
+
+function drawPlayer(t){
+  ctx.save(); ctx.translate(player.x, player.y);
+  // ışık halkası (cam rozeti → genişler)
+  const lr = S.badges.glass?210:(S.delivered.glass>=3?160:110);
+  const lg = ctx.createRadialGradient(0,0,10,0,0,lr);
+  lg.addColorStop(0, S.badges.zero?'#ffe98a55':'#bfefff33'); lg.addColorStop(1,'#bfefff00');
+  ctx.fillStyle=lg; ctx.beginPath(); ctx.arc(0,0,lr,0,6.28); ctx.fill();
+
+  ctx.scale(player.dir,1);
+  ctx.rotate(Math.max(-0.4,Math.min(0.4,player.vy/700)));
+  if(player.hurt>0) ctx.globalAlpha = 0.65+0.35*Math.sin(t*30);
+  const bob = Math.sin(t*5)*3;
+  if(mascotOK){
+    const w = 130, h = w*mascot.height/mascot.width;
+    ctx.shadowColor='#000'; ctx.shadowBlur=14;
+    ctx.drawImage(mascot,-w/2,-h/2+bob,w,h);
+    ctx.shadowBlur=0;
+  } else {
+    // yedek çizim
+    ctx.fillStyle='#4fb6e8'; ctx.beginPath(); ctx.ellipse(0,bob,34,24,0,0,6.28); ctx.fill();
+    ctx.fillStyle='#2f87bd'; ctx.beginPath(); ctx.ellipse(-4,bob-2,24,17,0,0,6.28); ctx.fill();
+    ctx.fillStyle='#4fb6e8'; ctx.beginPath(); ctx.arc(34,bob-4,12,0,6.28); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(38,bob-7,4,0,6.28); ctx.fill();
+    ctx.fillStyle='#000'; ctx.beginPath(); ctx.arc(39,bob-7,2,0,6.28); ctx.fill();
+    ctx.fillStyle='#d62828'; ctx.fillRect(24,bob+4,10,6);   // izci fuları
+  }
+  ctx.globalAlpha=1;
+  // kabuktaki çöpler (envanter)
+  player.inv.forEach((it,i)=>{ ctx.fillStyle=TYPES[it].color; ctx.beginPath(); ctx.arc(-20+i*11,bob-34,5,0,6.28); ctx.fill(); ctx.strokeStyle='#0008'; ctx.stroke(); });
+  ctx.restore();
+
+  // Caretta konuşma balonu
+  if(speech.t>0){
+    ctx.font='bold 15px sans-serif'; ctx.textAlign='center';
+    const w=Math.min(520,ctx.measureText(speech.text).width+24);
+    ctx.fillStyle='#fffffff2'; ctx.beginPath(); ctx.roundRect(player.x-w/2,player.y-120,w,32,12); ctx.fill();
+    ctx.fillStyle='#08334d'; ctx.fillText(speech.text,player.x,player.y-99,w-16);
+  }
+}
+
+function drawHUD(){
+  // Kabuk envanteri
+  ctx.fillStyle='#021a2bcc'; ctx.beginPath(); ctx.roundRect(10,10,210,74,12); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.font='bold 13px sans-serif'; ctx.textAlign='left';
+  ctx.fillText('🐢 KABUK ENVANTERİ', 20, 28);
+  for(let i=0;i<player.slots;i++){
+    const x=20+i*38; ctx.strokeStyle='#7fe3ff'; ctx.lineWidth=2; ctx.beginPath(); ctx.roundRect(x,36,32,32,8); ctx.stroke();
+    if(player.inv[i]){ ctx.fillStyle=TYPES[player.inv[i]].color; ctx.beginPath(); ctx.roundRect(x+5,41,22,22,6); ctx.fill(); }
+  }
+  // Sıcaklık barı
+  ctx.fillStyle='#021a2bcc'; ctx.beginPath(); ctx.roundRect(10,92,210,36,12); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.font='12px sans-serif'; ctx.fillText('🌡️ Termal Stres',20,108);
+  ctx.fillStyle='#ffffff22'; ctx.fillRect(20,114,190,8);
+  ctx.fillStyle=player.heat>70?'#ff3b1a':'#ffb21f'; ctx.fillRect(20,114,190*player.heat/100,8);
+
+  // Sayaç
+  ctx.fillStyle='#021a2bcc'; ctx.beginPath(); ctx.roundRect(W-250,10,240,56,12); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.font='bold 13px sans-serif'; ctx.textAlign='left';
+  ctx.fillText(`♻️ Teslim: ${S.totalDelivered} / 20 (üs kilidi)`, W-240, 30);
+  let bx=W-240;
+  for(const b of BADGES){ ctx.globalAlpha=S.badges[b.id]?1:0.25; ctx.font='20px sans-serif'; ctx.fillText(b.icon,bx,56); bx+=38; }
+  ctx.globalAlpha=1;
+
+  // Yön oku (üs açıksa)
+  if(base.open){
+    const a=Math.atan2(base.y-player.y, base.x-player.x);
+    ctx.save(); ctx.translate(W/2,H-44); ctx.rotate(a); ctx.fillStyle='#7fe3ff'; ctx.beginPath(); ctx.moveTo(22,0); ctx.lineTo(-10,-12); ctx.lineTo(-10,12); ctx.fill(); ctx.restore();
+  }
+
+  // İpucu
+  ctx.fillStyle='#ffffffaa'; ctx.font='12px sans-serif'; ctx.textAlign='center';
+  ctx.fillText('Oklar/WASD: yüz   •   Boşluk: yakındaki kabukluya çöp ver   •   Q: sıradaki çöpü seç', W/2, H-8);
+
+  // Rozet bildirimleri
+  toasts.forEach((t,i)=>{
+    ctx.globalAlpha=Math.min(1,t.life);
+    ctx.fillStyle='#021a2bf0'; ctx.beginPath(); ctx.roundRect(W/2-250,90+i*44,500,36,12); ctx.fill();
+    ctx.strokeStyle=t.color; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle=t.color; ctx.font='bold 15px sans-serif'; ctx.textAlign='center'; ctx.fillText(t.t,W/2,114+i*44);
+    ctx.globalAlpha=1;
+  });
+}
+
+// ============ EKRANLAR ============
+function showMenu(){
+  overlay.style.display='flex';
+  card.innerHTML = `
+    <h1>🐢 Caretta</h1>
+    <div class="sub">Okyanus Kâşifleri'nin İzinde</div>
+    <p>Buzullar eridi, şehir sular altında kaldı. Küçük deniz elçisi <b>Caretta</b>, kaybolan <b>Okyanus Kâşifleri</b>'ni arıyor.
+    Yolda kabuklu dostlarına çöp getir, sıcak sulardan kaç, rozetlerini topla!</p>
+    <div class="keys">
+      <b>Kabuklular renkli kutular gibi çalışır:</b><br>
+      <span class="dot" style="background:#ffd21f"></span>Sarı = Plastik
+      <span class="dot" style="background:#2ecc71"></span>Yeşil = Cam
+      <span class="dot" style="background:#aab4bd"></span>Gri = Metal
+      <span class="dot" style="background:#3b8cff"></span>Mavi = Kağıt<br><br>
+      ⬅️⬆️⬇️➡️ / WASD → Yüz<br>
+      Çöpe değ → kabuğuna yüklenir (kabuk doldukça yavaşlarsın)<br>
+      <b>Boşluk</b> → yanındaki kabukluya çöp ver &nbsp; <b>Q</b> → sıradaki çöpü seç<br>
+      🔥 Sıcak sudan uzak dur, ısı barı dolarsa bayılırsın!
+    </div>
+    <button id="startBtn">Dalışa Başla</button>`;
+  document.getElementById('startBtn').onclick = startGame;
+}
+function showWin(){
+  overlay.style.display='flex';
+  const earned = BADGES.filter(b=>S.badges[b.id]).map(b=>`${b.icon} ${b.name}`).join('<br>');
+  card.innerHTML = `
+    <h1>🏆 İklim Elçisi!</h1>
+    <div class="sub">Okyanus Kâşifleri'ni buldun!</div>
+    <p>“Ben Caretta — şehri temizledik, sular soğumaya başladı. Okyanuslar olmadan iklim istikrarı olmaz!”</p>
+    <p><b>Toplam teslim:</b> ${S.totalDelivered} atık &nbsp;•&nbsp; <b>Süre:</b> ${Math.round(S.time)} sn</p>
+    <div class="keys"><b>Kazandığın rozetler:</b><br>${earned}</div>
+    <button id="againBtn">Tekrar Oyna</button>`;
+  document.getElementById('againBtn').onclick = startGame;
+}
+function startGame(){ newGame(); state='play'; overlay.style.display='none'; last=performance.now(); }
+
+// ============ DÖNGÜ ============
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05,(now-last)/1000); last=now;
+  if(state==='play'){ update(dt); }
+  if(S) draw(); else { ctx.fillStyle='#06314d'; ctx.fillRect(0,0,W,H); }
+  requestAnimationFrame(loop);
+}
+newGame(); showMenu(); state='menu';
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
